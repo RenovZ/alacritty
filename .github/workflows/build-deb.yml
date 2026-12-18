@@ -1,0 +1,113 @@
+name: Build Alacritty deb
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['22.04', '24.04', '26.04']
+
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+
+    steps:
+      - name: Install git and helper tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl jq
+
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config libfontconfig1-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev python3 scdoc ncurses-bin
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package deb
+        env:
+          UBUNTU: ${{ matrix.ubuntu }}
+        run: |
+          set -eux
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          PKG=alacritty_${VERSION}-1_${UBUNTU}_amd64
+
+          mkdir -p pkg/DEBIAN pkg/usr/bin \
+            pkg/usr/share/applications \
+            pkg/usr/share/metainfo \
+            pkg/usr/share/icons/hicolor/scalable/apps \
+            pkg/usr/share/man/man1 pkg/usr/share/man/man5 \
+            pkg/usr/share/bash-completion/completions \
+            pkg/usr/share/zsh/vendor-completions \
+            pkg/usr/share/fish/vendor_completions.d \
+            pkg/usr/share/terminfo
+
+          install -Dm755 target/release/alacritty pkg/usr/bin/alacritty
+          install -Dm644 extra/linux/Alacritty.desktop \
+            pkg/usr/share/applications/Alacritty.desktop
+          install -Dm644 extra/linux/org.alacritty.Alacritty.appdata.xml \
+            pkg/usr/share/metainfo/org.alacritty.Alacritty.appdata.xml
+          install -Dm644 extra/logo/alacritty-term.svg \
+            pkg/usr/share/icons/hicolor/scalable/apps/Alacritty.svg
+
+          install -Dm644 extra/completions/alacritty.bash \
+            pkg/usr/share/bash-completion/completions/alacritty
+          install -Dm644 extra/completions/_alacritty \
+            pkg/usr/share/zsh/vendor-completions/_alacritty
+          install -Dm644 extra/completions/alacritty.fish \
+            pkg/usr/share/fish/vendor_completions.d/alacritty.fish
+
+          scdoc < extra/man/alacritty.1.scd | gzip -9n > pkg/usr/share/man/man1/alacritty.1.gz
+          scdoc < extra/man/alacritty.5.scd | gzip -9n > pkg/usr/share/man/man5/alacritty.5.gz
+          tic -xe alacritty,alacritty-direct extra/alacritty.info -o pkg/usr/share/terminfo
+
+          cat > pkg/DEBIAN/control <<EOF
+          Package: alacritty
+          Version: ${VERSION}-1
+          Architecture: amd64
+          Maintainer: your-name <your@email>
+          Depends: libc6, libfontconfig1, libfreetype6, libgcc-s1, libxkbcommon0
+          Description: GPU-accelerated terminal emulator
+          EOF
+
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group pkg "dist/${PKG}.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alacritty-deb-${{ matrix.ubuntu }}
+          path: dist/*.deb
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: alacritty-deb-*
+          merge-multiple: true
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.deb
